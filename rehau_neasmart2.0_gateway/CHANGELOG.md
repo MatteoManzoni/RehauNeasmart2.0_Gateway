@@ -1,3 +1,15 @@
+## 0.4.0
+
+- Fix setpoints and operation states spreading between zones. A Modbus RTU reply carries no register address, so the Rehau base pairs replies with requests by order only. When a reply arrived late it was applied to the next polled zone, and because the gateway answered every poll with the last value it had seen on the bus, zone A's setpoint could be copied into zone B. Rehau then broadcast the new value and it became permanent
+- Zone command registers (`N00` state, `N01` setpoint) are now answered with `0` ("no data", Rehau republishes its own value) unless Home Assistant has a pending command for that zone. A late or misrouted neutral reply changes nothing
+- Pending zone commands are served one zone at a time, debounced (`command_debounce_seconds`, default 2 s, so a UI slider only sends its final value) and finished when Rehau broadcasts the same value back
+- While a zone command is served, the other register of that zone is answered with Rehau's own current value. Rehau reads state and setpoint together and ignores a setpoint paired with state `0`
+- Misroute guard: a zone that changes, right after it was polled, to a value just served to another zone is logged and restored (`misroute_auto_correct`, default on)
+- The register database is committed every 30 s in the background instead of on every bus write, so Modbus replies are not delayed by disk I/O
+- `/health` exposes `command_router` counters
+- `neutral_command_replies: false` restores the 0.3.1 behaviour
+- Global mode/state registers are unchanged
+
 ## 0.3.1
 
 - Serve the REST API with Waitress instead of the Flask development server

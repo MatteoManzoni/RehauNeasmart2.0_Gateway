@@ -19,12 +19,15 @@ This Add-On supports persistent storage (static size at around 3M) for registers
 - `startup_global_mode` and `startup_global_state` default to `0`, which sends no startup command and leaves the values unknown until REHAU or Home Assistant supplies them. If your base never republishes global registers, configure deterministic startup values using mode `1-5` and state `1-6`. These are real commands and can change the system when the base next reads them.
 - Global mode values are `1` Auto, `2` Heating, `3` Cooling, `4` Manual Heating, and `5` Manual Cooling. Global state values are `1` Normal, `2` Reduced, `3` Standby, `4` Time Program, `5` Party, and `6` Holiday/Absence.
 - `suppress_sysbus_noise` defaults to `true`. It filters only known proprietary multi-base traffic rejected by pymodbus; suppression counters remain visible in `/health`. Set it to `false` for raw protocol troubleshooting.
+- `neutral_command_replies` defaults to `true`. Zone command registers (`N00` state, `N01` setpoint) are answered with `0` ("no data") unless Home Assistant has a pending command for that zone. Modbus RTU replies carry no register address and the Rehau base pairs them with requests by order only, so a late reply used to copy one zone's setpoint or state into the next polled zone. A neutral reply cannot do that. Set it to `false` to restore the 0.3.1 behaviour.
+- `command_debounce_seconds` defaults to `2`. Repeated Home Assistant writes to the same register within this time are coalesced and only the last value is offered to Rehau.
+- `misroute_auto_correct` defaults to `true`. If a zone changes, right after Rehau polled it, to a value the gateway has just served to another zone, the change is logged as a misroute and the previous value is restored.
 
 The gateway supports the documented master plus four-slave topology. Zone addresses therefore span base IDs `1-5`, channel IDs `1-12`, and Modbus room registers through `6001`.
 
 ## Health endpoint
 
-- `GET /health` returns JSON including `registers_receiving_updates`, `registers_stale`, `registers_age_seconds`, `last_register_write`, `stale_after_seconds`, `persist_command_registers`, `command_sync_timeout_seconds`, `pending_command_registers`, startup defaults, and `pymodbus_sysbus_noise` counters
+- `GET /health` returns JSON including `registers_receiving_updates`, `registers_stale`, `registers_age_seconds`, `last_register_write`, `stale_after_seconds`, `persist_command_registers`, `command_sync_timeout_seconds`, `pending_command_registers`, startup defaults, `pymodbus_sysbus_noise` counters and `command_router` counters (`commands_acknowledged`, `commands_timed_out`, `neutral_replies`, `misroutes_detected`, ...)
 - Every REST response also includes the freshness headers `X-Rehau-Registers-Stale`, `X-Rehau-Registers-Age-Seconds`, and `X-Rehau-Last-Register-Write`
 
 ## Known issues

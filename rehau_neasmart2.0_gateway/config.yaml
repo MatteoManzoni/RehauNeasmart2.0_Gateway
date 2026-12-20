@@ -1,5 +1,5 @@
 name: Rehau Neasmart 2.0 Gateway
-version: "0.3.1"
+version: "0.4.0"
 slug: rehau_neasmart_gateway
 description: Shim between Rehau Neasmart 2.0 Modbus RTU-Serial/TCP and REST
 url: "https://github.com/matteomanzoni/rehauneasmart2.0_gateway/blob/main/rehau_neasmart2.0_gateway"
@@ -27,6 +27,9 @@ options:
   startup_global_mode: 0
   startup_global_state: 0
   suppress_sysbus_noise: true
+  neutral_command_replies: true
+  command_debounce_seconds: 2
+  misroute_auto_correct: true
 schema:
   listen_address: "str?"
   listen_port: "str?"
@@ -40,3 +43,6 @@ schema:
   startup_global_mode: "int?"
   startup_global_state: "int?"
   suppress_sysbus_noise: "bool?"
+  neutral_command_replies: "bool?"
+  command_debounce_seconds: "int?"
+  misroute_auto_correct: "bool?"
