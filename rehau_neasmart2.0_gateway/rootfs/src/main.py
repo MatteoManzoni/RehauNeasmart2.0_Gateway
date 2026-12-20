@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 import dpt_9001
 import const
+from command_router import CommandRouter
 from pymodbus.datastore import (
     ModbusSequentialDataBlock,
     ModbusServerContext,
@@ -128,6 +129,32 @@ class LockingPersistentDataBlock(ModbusSequentialDataBlock):
     pending_command_registers = {}
     startup_global_mode = const.DEFAULT_STARTUP_GLOBAL_MODE
     startup_global_state = const.DEFAULT_STARTUP_GLOBAL_STATE
+    # Zone command routing (fix for setpoints spreading between zones)
+    router = None
+    zone_command_registers = frozenset()
+
+    @classmethod
+    def configure_router(cls, enabled, debounce_seconds, ack_timeout_seconds, auto_correct_misroute):
+        zone_regs = set()
+        for base_id in range(1, const.MAX_BASES + 1):
+            for zone_id in range(1, const.MAX_ZONES_PER_BASE + 1):
+                zone_addr = (base_id - 1) * const.NEASMART_BASE_SLAVE_ADDR + zone_id * const.BASE_ZONE_ID
+                zone_regs.add(zone_addr)
+                zone_regs.add(zone_addr + const.ZONE_SETPOINT_ADDR_OFFSET)
+        cls.zone_command_registers = frozenset(zone_regs)
+        if not enabled:
+            cls.router = None
+            return
+        cls.router = CommandRouter(
+            cls.zone_command_registers,
+            zone_of=lambda register: register - (register % const.BASE_ZONE_ID),
+            debounce_seconds=debounce_seconds,
+            ack_timeout_seconds=ack_timeout_seconds,
+            auto_correct_misroute=auto_correct_misroute,
+        )
+
+    def _routed(self, register):
+        return self.__class__.router is not None and register in self.__class__.zone_command_registers
 
     def setValues(self, address, value):
         self.set_modbus_values(address, value)
@@ -147,6 +174,14 @@ class LockingPersistentDataBlock(ModbusSequentialDataBlock):
             for k in range(0, len(value)):
                 register = address + k
                 register_value = value[k]
+                if self._routed(register):
+                    if source == "rest":
+                        self.__class__.router.rest_write(register, register_value, now)
+                        # the block keeps the bus truth, the command lives in the router
+                        values_to_store[k] = super().getValues(register, count=1)[0]
+                    else:
+                        self.__class__.router.modbus_write(register, register_value, now)
+                    continue
                 if source == "modbus" and self._should_ignore_modbus_command_write(
                     register,
                     register_value,
@@ -171,12 +206,37 @@ class LockingPersistentDataBlock(ModbusSequentialDataBlock):
             result = super().getValues(address, count=count)
             if function_code == const.READ_HR_CODE:
                 self._mark_pending_command_registers_read(address, count)
+                if self.__class__.router is not None:
+                    now = time.time()
+                    result = [
+                        self.__class__.router.modbus_read(address + k, now)
+                        if self._routed(address + k) else result[k]
+                        for k in range(len(result))
+                    ]
             return result
 
     def get_rest_values(self, address, count=1):
         with self.lock:
             result = super().getValues(address, count=count)
+            if self.__class__.router is not None:
+                result = [
+                    self.__class__.router.display_value(address + k)
+                    if self._routed(address + k) else result[k]
+                    for k in range(len(result))
+                ]
             return result
+
+    @classmethod
+    def router_info(cls):
+        if cls.router is None:
+            return {"enabled": False}
+        with cls.lock:
+            return {
+                "enabled": True,
+                "pending_commands": cls.router.pending_count(),
+                "active_zone_register": cls.router.active_zone,
+                **cls.router.stats,
+            }
 
     @classmethod
     def create_lpdb(cls, reg_datastore_path):
@@ -189,7 +249,19 @@ class LockingPersistentDataBlock(ModbusSequentialDataBlock):
             init_dict.close()
 
         _logger.warning("Using DB at {}".format(reg_datastore_path))
-        cls.reg_dict = SqliteDict(reg_datastore_path, tablename=const.SQLITEDICT_REGS_TABLE, autocommit=True)
+        # autocommit on every bus write blocked Modbus replies (late replies are what
+        # made REHAU copy setpoints between zones); commit in the background instead
+        cls.reg_dict = SqliteDict(reg_datastore_path, tablename=const.SQLITEDICT_REGS_TABLE, autocommit=False)
+
+        def _periodic_commit():
+            while True:
+                time.sleep(const.SQLITE_COMMIT_INTERVAL_SECONDS)
+                try:
+                    cls.reg_dict.commit(blocking=False)
+                except Exception as err:  # never let persistence stop the gateway
+                    _logger.warning("Register DB commit failed: %s", err)
+
+        threading.Thread(target=_periodic_commit, daemon=True).start()
 
         sorted_dict = dict(sorted(cls.reg_dict.iteritems(), key=lambda x: int(x[0])))
 
@@ -682,6 +754,7 @@ def get_health():
             "status": "ok",
             "registers_receiving_updates": not freshness["registers_stale"],
             "pymodbus_sysbus_noise": pymodbus_noise_stats(),
+            "command_router": LockingPersistentDataBlock.router_info(),
             **freshness,
         }
     )
@@ -712,10 +785,32 @@ if __name__ == "__main__":
             "suppress_sysbus_noise",
             const.DEFAULT_SUPPRESS_SYSBUS_NOISE,
         )
+        neutral_command_replies = config.get(
+            "neutral_command_replies",
+            const.DEFAULT_NEUTRAL_COMMAND_REPLIES,
+        )
+        command_debounce_seconds = config.get(
+            "command_debounce_seconds",
+            const.DEFAULT_COMMAND_DEBOUNCE_SECONDS,
+        )
+        misroute_auto_correct = config.get(
+            "misroute_auto_correct",
+            const.DEFAULT_MISROUTE_AUTO_CORRECT,
+        )
 
     LockingPersistentDataBlock.configure_staleness(registers_stale_after_seconds)
     LockingPersistentDataBlock.configure_command_registers(persist_command_registers)
     LockingPersistentDataBlock.configure_command_sync_timeout(command_sync_timeout_seconds)
+    LockingPersistentDataBlock.configure_router(
+        bool(neutral_command_replies),
+        float(command_debounce_seconds),
+        float(max(int(command_sync_timeout_seconds), 30)),
+        bool(misroute_auto_correct),
+    )
+    _logger.info(
+        "Zone command routing (neutral replies): %s",
+        "enabled" if neutral_command_replies else "disabled (legacy 0.3.1 behaviour)",
+    )
     configure_pymodbus_logging(slave_ids, suppress_sysbus_noise)
     context, datablock = setup_server_context(
         const.DATASTORE_PATH,
